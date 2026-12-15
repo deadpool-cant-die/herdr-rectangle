@@ -1,0 +1,375 @@
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+import uuid
+
+DATA = Path(__file__).resolve().parents[2] / "data" / "rectangle"
+DIRECTIONS = {"left", "right", "up", "down"}
+FIXED = {f"{axis}{n}" for axis in ("cols", "rows") for n in range(2, 7)}
+CORNERS = {f"corner-{y}-{x}" for y in ("up", "down") for x in ("left", "right")}
+MODES = DIRECTIONS | FIXED | CORNERS | {
+    "main", "main-right", "main-up", "main-down", "center", "center-band", "equal", "rows", "grid", "restore",
+} | {f"{kind}-{d}" for d in DIRECTIONS for kind in ("duo", "third", "sixty")}
+CUSTOM = re.compile(r"mix-([12])-(left|right|up|down)-(25|[3-6][05]|70|75)-(equal|rows|(?:cols|rows)[2-6])")
+UNSUPPORTED = "이 탭은 지원하지 않아요. 로컬 터미널만 있는 탭을 선택해 주세요."
+
+
+class Refused(Exception):
+    pass
+
+
+def rpc(method, *, process, **params):
+    def expired(*_):
+        raise TimeoutError(method)
+
+    seq = 1 if method == "doc.get" else 2
+    request = dict(jsonrpc="2.0", id=seq, method=method, params=dict(name="herdr-app", **params))
+    # Bound both a blocked write and a partial response on this single-threaded CLI.
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.alarm(4)
+        process.stdin.write(json.dumps(request) + "\n")
+        process.stdin.flush()
+        reply = json.loads(process.stdout.readline())
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    if reply["id"] != seq:
+        raise ValueError("Unexpected reply")
+    if "error" in reply:
+        if reply["error"].get("data", {}).get("kind") == "conflict":
+            raise Refused("다른 화면에서 배치가 바뀌었어요. 다시 시도해 주세요.")
+        raise Refused("Herdr가 배치 요청을 거절했어요.")
+    return reply["result"]
+
+
+def structure(node, leaves):
+    kind, key = node["type"], node["id"]
+    shape = {"type": kind, "id": key}
+    if "size" in node:
+        size = node["size"]
+        if (set(size) not in ({"px"}, {"weight"}) or
+                not all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0 for v in size.values())):
+            raise Refused(UNSUPPORTED)
+        shape["size"] = size
+    if kind == "block":
+        if key in leaves or not re.fullmatch(r"t[a-z0-9]+", node["content"].get("terminal", "")):
+            raise Refused(UNSUPPORTED)
+        leaves[key] = {k: v for k, v in node.items() if k != "size"}
+    elif (kind in ("row", "column") and node["children"]
+          and not node.keys() - {"id", "type", "children", "size"}):
+        shape["children"] = [structure(c, leaves) for c in node["children"]]
+    else:
+        raise Refused(UNSUPPORTED)
+    return shape
+
+
+def arrange(mode, tab, pane, leaves, aspect=16/9):
+    def split(axis, children, weights=None):
+        if len(children) == 1:
+            return children[0]
+        weights = weights or [1] * len(children)
+        total = sum(weights)
+        for child, weight in zip(children, weights):
+            child["size"] = {"weight": weight / total}
+        return {"id": "s" + uuid.uuid4().hex, "type": axis, "children": children}
+
+    def bands(items, count, columns):
+        outer, inner = ("row", "column") if columns else ("column", "row")
+        size, extra = divmod(len(items), count)
+        groups = []
+        start = 0
+        for i in range(count):
+            end = start + size + (i < extra)
+            groups.append(split(inner, items[start:end]))
+            start = end
+        return split(outer, groups)
+
+    def grid(items, ratio):
+        # Aim for 8:5 terminals, grouping across the shorter axis so the last band stays useful.
+        n = len(items)
+        columns = ratio < 1
+        count = round(math.sqrt(n * (ratio / 1.6 if columns else 1.6 / ratio)))
+        count = min(n // 2, max(2 if n >= 5 else 1, count))
+        return bands(items, max(1, count), columns)
+
+    def fixed(items, layout):
+        if layout in ("equal", "rows"):
+            return split("row" if layout == "equal" else "column", items)
+        count = int(layout[-1])
+        columns = layout.startswith("cols")
+        if len(items) <= count:
+            unit = "열" if columns else "행"
+            raise Refused(f"{count}{unit} 배치에는 창이 {count + 1}개 이상 필요해요.")
+        return bands(items, count, columns)
+
+    blocks = list(leaves.values())
+    if mode in ("equal", "rows") or mode in FIXED:
+        root = fixed(blocks, mode)
+    elif mode == "grid":
+        root = grid(blocks, aspect)
+    else:
+        lead = leaves[pane]
+        others = [b for b in blocks if b["id"] != pane]
+        if len(others) < 2 and mode.startswith(("center", "corner-", "duo-")):
+            raise Refused("이 배치에는 창이 3개 이상 필요해요.")
+        if mode.startswith("center"):
+            band = mode == "center-band"
+            mid = (len(others) + 1) // 2
+            ratio = aspect * 4 if band else aspect / 4
+            root = split("column" if band else "row",
+                         [grid(others[:mid], ratio), lead, grid(others[mid:], ratio)], [1, 2, 1])
+        elif mode in CORNERS:
+            # For three terminals the far half stays whole. Otherwise fill all four quarters.
+            cut = (len(others) + 1) // 3
+            near = [lead, grid(others[:cut], aspect)]
+            far = others[cut:]
+            mid = (len(far) + 1) // 2
+            rows = [split("row", near[::-1] if mode.endswith("-right") else near),
+                    split("row", [grid(group, aspect) for group in (far[:mid], far[mid:]) if group])]
+            root = split("column", rows[::-1] if "-down-" in mode else rows)
+        else:
+            custom = CUSTOM.fullmatch(mode)
+            if custom:
+                number, direction, percent, layout = custom.groups()
+                remaining = len(blocks) - int(number)
+                if remaining < 1 or (remaining == 1 and layout != "equal"):
+                    raise Refused("맞춤 배치에 필요한 창이 부족해요.")
+                duo = number == "2"
+                weights = [int(percent), 100 - int(percent)]
+            else:
+                direction = mode.split("-")[-1]
+                duo = mode.startswith("duo-")
+                weights = {"main": [2, 1], "duo": [2, 1], "third": [1, 2],
+                           "sixty": [3, 2]}.get(mode.split("-")[0], [1, 1])
+            vertical = direction in ("up", "down")
+            if duo:
+                following = others.pop(blocks.index(lead) % len(others))
+                lead = split("row" if vertical else "column", [lead, following])
+            share = weights[1] / sum(weights)
+            rest = fixed(others, layout) if custom else grid(others, aspect / share if vertical else aspect * share)
+            pair = [lead, rest]
+            if direction in ("right", "down"):
+                pair.reverse()
+                weights.reverse()
+            root = split("column" if vertical else "row", pair, weights)
+    root["id"] = tab
+    return root
+
+
+def resized(current, slots, pinned):
+    if current["type"] != slots["type"]:
+        return None
+    result = dict(slots, id=current["id"])
+    if slots["type"] == "block":
+        return None if slots["id"] in pinned and slots["id"] != current["id"] else result
+    if len(current["children"]) != len(slots["children"]):
+        return None
+    result["children"] = []
+    for before, after in zip(current["children"], slots["children"]):
+        child = resized(before, after, pinned)
+        if child is None:
+            return None
+        result["children"].append(child)
+    return result
+
+
+def centers(tree, aspect):
+    positions = {}
+
+    def visit(node, x, y, width, height):
+        if node["type"] == "block":
+            positions[node["id"]] = (x + width / 2, y + height / 2)
+            return
+        sizes = [child.get("size", {}) for child in node["children"]]
+        # Without absolute tab dimensions, mixed px/weight splits use one share per fixed child.
+        unit = "px" if all("px" in size for size in sizes) else "weight"
+        weights = [size.get(unit, 1) for size in sizes]
+        total = sum(weights)
+        for child, weight in zip(node["children"], weights):
+            share = weight / total
+            if node["type"] == "row":
+                visit(child, x, y, width * share, height)
+                x += width * share
+            else:
+                visit(child, x, y, width, height * share)
+                y += height * share
+
+    scale = max(1, aspect)
+    visit(tree, 0, 0, aspect / scale, 1 / scale)
+    return positions
+
+
+def assignment(cost):
+    """Hungarian minimum-cost matching. Return the source row for each destination column."""
+    n = len(cost)
+    u, v = [0] * (n + 1), [0] * (n + 1)
+    owner, previous = [0] * (n + 1), [0] * (n + 1)
+    for row in range(1, n + 1):
+        owner[0] = row
+        column = 0
+        best = [math.inf] * (n + 1)
+        used = [False] * (n + 1)
+        while owner[column]:
+            used[column] = True
+            i = owner[column]
+            delta, next_column = math.inf, 0
+            for j in range(1, n + 1):
+                if used[j]:
+                    continue
+                reduced = cost[i - 1][j - 1] - u[i] - v[j]
+                if reduced < best[j]:
+                    best[j], previous[j] = reduced, column
+                if best[j] < delta or (best[j] == delta and owner[next_column] and not owner[j]):
+                    delta, next_column = best[j], j
+            for j in range(n + 1):
+                if used[j]:
+                    u[owner[j]] += delta
+                    v[j] -= delta
+                else:
+                    best[j] -= delta
+            column = next_column
+        while column:
+            owner[column] = owner[previous[column]]
+            column = previous[column]
+    return [row - 1 for row in owner[1:]]
+
+
+def place(current, slots, mode, pane, order, aspect):
+    pinned = set()
+    if mode not in FIXED and mode not in ("grid", "equal", "rows"):
+        pinned.add(pane)
+        if mode.startswith(("duo-", "mix-2-")):
+            pinned.add(order[(order.index(pane) + 1) % len(order)])
+    same = resized(current, slots, pinned)
+    if same is not None:
+        return same
+
+    before = centers(current, aspect)
+    after = centers(slots, aspect)
+    sources = [key for key in before if key not in pinned]
+    targets = [key for key in after if key not in pinned]
+    cost = [[(before[src][0] - after[dst][0]) ** 2 + (before[src][1] - after[dst][1]) ** 2
+             for dst in targets] for src in sources]
+    assigned = {key: sources[i] for key, i in zip(targets, assignment(cost))}
+
+    def fill(node):
+        if node["type"] == "block":
+            node["id"] = assigned.get(node["id"], node["id"])
+        else:
+            for child in node["children"]:
+                fill(child)
+
+    fill(slots)
+    return slots
+
+
+def same_layout(a, b, repeat=False):
+    # Split IDs are regenerated. Only an unchanged repeat already proved the original pane order.
+    if a["type"] != b["type"] or a.get("size") != b.get("size"):
+        return False
+    if a["type"] == "block":
+        return repeat or a["id"] == b["id"]
+    left, right = a["children"], b["children"]
+    return len(left) == len(right) and all(same_layout(x, y, repeat) for x, y in zip(left, right))
+
+
+def restore(node, leaves):
+    if node["type"] == "block":
+        block = leaves.pop(node["id"])
+        return dict(block, size=node["size"]) if "size" in node else block
+    return dict(node, children=[restore(child, leaves) for child in node["children"]])
+
+
+def save(path, value):
+    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
+        json.dump(value, file)
+    os.replace(file.name, path)
+
+
+def apply(mode, tab_id, pane_id, aspect=16/9):
+    aspect = float(aspect)
+    if not math.isfinite(aspect) or aspect <= 0:
+        aspect = 16/9
+    if (mode not in MODES and not CUSTOM.fullmatch(mode)) or not re.fullmatch(r"tb[a-f0-9]{32}", tab_id):
+        raise Refused(UNSUPPORTED)
+    hc = shutil.which("hc") or str(Path.home() / ".local/bin/hc")
+    with subprocess.Popen([hc, "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True) as process:
+        try:
+            update(process, mode, tab_id, pane_id, aspect)
+        finally:
+            process.kill()
+
+
+def update(process, mode, tab_id, pane_id, aspect):
+    doc = rpc("doc.get", process=process)
+    tabs = [t for s in doc["value"]["spaces"] if not s.get("machine")
+            for t in s["tabs"] if t["id"] == tab_id]
+    if len(tabs) != 1 or tabs[0]["root"]["id"] != tab_id:
+        raise Refused(UNSUPPORTED)
+    tab = tabs[0]
+    leaves = {}
+    current = structure(tab["root"], leaves)
+    if pane_id not in leaves or len({b["content"]["terminal"] for b in leaves.values()}) != len(leaves):
+        raise Refused(UNSUPPORTED)
+    if len(leaves) < 2:
+        raise Refused("같은 탭에 터미널이 두 개 이상 필요해요. ⌘D로 분할해 보세요.")
+    path = DATA / (tab_id + ".json")
+    previous = json.loads(path.read_text()) if path.exists() else None
+    unchanged = previous and previous["expected"] == current
+    if mode == "restore":
+        if not unchanged:
+            raise Refused("저장된 배치가 없거나 탭 구성이 바뀌어 복원하지 않았어요.")
+        target = restore(previous["original"], leaves)
+        if leaves or target["id"] != tab_id or structure(target, {}) != previous["original"]:
+            raise Refused(UNSUPPORTED)
+    else:
+        slots = {key: {"type": "block", "id": key} for key in leaves}
+        layout = arrange(mode, tab_id, pane_id, slots, aspect)
+        intent = [mode, pane_id]
+        if unchanged and previous.get("intent") == intent and same_layout(layout, current, repeat=True):
+            return
+        expected = place(current, layout, mode, pane_id, list(leaves), aspect)
+        if same_layout(expected, current):
+            return
+        target = restore(expected, leaves)
+        if leaves or structure(target, {}) != expected:
+            raise Refused(UNSUPPORTED)
+        # Save before writing so a lost reply never loses the original layout.
+        save(path, {"original": previous["original"] if unchanged else current,
+                    "expected": expected, "intent": intent})
+    tab["root"] = target
+    try:
+        rpc("doc.set", process=process, value=doc["value"], version=doc["version"])
+    except Refused:
+        if mode != "restore":
+            if previous:
+                save(path, previous)
+            else:
+                path.unlink()
+        raise
+    if mode == "restore":
+        path.unlink()
+
+
+if __name__ == "__main__":
+    try:
+        DATA.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with (DATA / ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            apply(*sys.argv[1:])
+    except Refused as error:
+        print(error)
+        sys.exit(1)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+        print("Herdr 배치 정보를 확인할 수 없어요. 현재 배치를 확인해 주세요.")
+        sys.exit(1)

@@ -1,0 +1,68 @@
+# Herdr Rectangle
+
+[한국어](README.ko.md) · **In active development** · v0.1.0
+
+Arrange existing terminal panes inside a [Herdr T3](https://github.com/JinJieBeWater/herdr-t3) tab. Right-click a pane to preview layouts, choose a preset or adjust a custom split. The terminals stay in the tab.
+
+![Five sample panes and miniature layout previews](preview.png)
+
+*Illustration with sample data. The pane menu is in Korean.*
+
+## Install
+
+Use macOS with Python 3.9+, Herdr App, and the `hc` CLI on your PATH. Install [Herdr T3](https://github.com/JinJieBeWater/herdr-t3/tree/c329f3aea8d8c501a9ac93b65fc1d84763ff0f43#install) first and select its layout. Tested with Herdr App 0.1.21, Core 0.1.23 and T3 at `c329f3a`. The installer checks for compatible T3 menu files.
+
+```sh
+git clone https://github.com/deadpool-cant-die/herdr-rectangle.git
+cd herdr-rectangle && python3 install.py
+```
+
+The installer uses `HERDR_APP_HOME` or `~/.config/herdr-app`. It adds a keyboard listener to the T3 layout, installs the menu changes, and skips conflicting shortcuts. It refuses to overwrite a manual Rectangle installation. Keep the backup in `.herdr-rectangle-backup` for removal.
+
+## Try it
+
+1. Open a local terminal tab. Press **⌘D** to split right or **⇧⌘D** to split down.
+2. Right-click a pane and open **창 배치** (Arrange panes). Use Shift + right-click if a program captures the mouse.
+3. Pick one of six suggestions, or open **맞춤 배치** (Custom). Set the number of lead panes, edge and share, then click a preview row to apply. A single pane offers two split directions.
+4. Choose **원래 배치 복원** (Restore) to return to the layout saved before the first change.
+
+With two lead panes, the second is the next pane in the layout tree, wrapping at the end. The pair can take 25–75% of the tab in 5% steps. The remaining panes can share rows or columns. With six panes, the custom controls produce 570 distinct geometries, ignoring pane identities.
+
+| Shortcut | Action |
+| --- | --- |
+| ⌃⌥ ← / → / ↑ / ↓ | Give the selected pane half the tab |
+| ⌃⌥ M | Give it the left two-thirds |
+| ⌃⌥ E | Equal widths |
+| ⌃⌥ G | Automatic grid |
+| ⌃⌥ ⌫ | Restore |
+
+## What changes
+
+- Local terminal panes only. Exit pane zoom before arranging. Remote tabs and tabs containing mod panes are unsupported.
+- The helper reads the local `herdr-app` layout document through `hc connect` and writes the new layout only if the version still matches. It depends on Herdr's tree format. Check compatibility after upgrades.
+- Matching splits keep their pane order when possible. Other layouts minimize squared travel between pane centers while honoring explicit placements. Mixed pixel and relative sizes use estimated positions.
+- Restore data under `data/rectangle` contains layout structure, pane IDs and sizing. Manual layout changes can invalidate restore. Terminal output is never part of the saved layout.
+
+## Remove
+
+From the checkout, run `python3 install.py --uninstall`. Uninstall before updating T3, then install again after checking compatibility.
+
+## Test
+
+```sh
+python3 -B check.py
+python3 -B check-install.py /path/to/herdr-t3
+```
+
+The menu uses shared modules from T3. To test it without touching your running app, copy the pinned T3 menu to a temporary directory and overlay this repository's files. Use Node.js 22+.
+
+```sh
+tmp=$(mktemp -d)
+cp -R /path/to/herdr-t3/mods/t3-menu "$tmp/t3-menu"
+cp mods/t3-menu/*.* "$tmp/t3-menu/"
+node "$tmp/t3-menu/check-menu.cjs"
+```
+
+## License
+
+[Apache-2.0](LICENSE). Includes modified files from [Herdr T3](https://github.com/JinJieBeWater/herdr-t3) by JinJieBeWater and contributors. See [NOTICE](NOTICE).

@@ -1,0 +1,9 @@
+{
+  "title": "Herdr Rectangle (modified T3 menu)",
+  "place": "none",
+  "overlay": { "width": 220, "height": 280 },
+  "cloned_from": {
+    "name": "menu",
+    "version": "0.1.14"
+  }
+}

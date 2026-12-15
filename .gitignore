@@ -1,0 +1,17 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.local.md
+*.local.txt
+data/
+mods/rectangle/*
+!mods/rectangle/main.js
+!mods/rectangle/mod.json
+!mods/rectangle/rectangle.py
+# Herdr and T3 provide the other menu files locally.
+mods/t3-menu/*
+!mods/t3-menu/main.js
+!mods/t3-menu/mod.json
+!mods/t3-menu/popup-menu.js
+!mods/t3-menu/rectangles.js
+!mods/t3-menu/check-menu.cjs
