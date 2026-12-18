@@ -13,7 +13,7 @@
 macOS에서 Python 3.9 이상과 Herdr App이 필요해. 터미널에서 `hc`를 실행할 수 있어야 해. 먼저 [Herdr T3를 설치](https://github.com/JinJieBeWater/herdr-t3/tree/c329f3aea8d8c501a9ac93b65fc1d84763ff0f43#install)하고 T3 레이아웃을 선택해. Herdr App 0.1.21, Core 0.1.23, T3 `c329f3a` 기준으로 확인했어.
 
 ```sh
-git clone https://github.com/deadpool-cant-die/herdr-rectangle.git
+git clone https://github.com/justn-hyeok/herdr-rectangle.git
 cd herdr-rectangle && python3 install.py
 ```
 

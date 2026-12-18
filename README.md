@@ -13,7 +13,7 @@ Arrange existing terminal panes inside a [Herdr T3](https://github.com/JinJieBeW
 Use macOS with Python 3.9+, Herdr App, and the `hc` CLI on your PATH. Install [Herdr T3](https://github.com/JinJieBeWater/herdr-t3/tree/c329f3aea8d8c501a9ac93b65fc1d84763ff0f43#install) first and select its layout. Tested with Herdr App 0.1.21, Core 0.1.23 and T3 at `c329f3a`. The installer checks for compatible T3 menu files.
 
 ```sh
-git clone https://github.com/deadpool-cant-die/herdr-rectangle.git
+git clone https://github.com/justn-hyeok/herdr-rectangle.git
 cd herdr-rectangle && python3 install.py
 ```
 
